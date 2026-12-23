@@ -986,10 +986,11 @@ static int file_utime(lua_State * L)
   const char *file = luaL_checkstring(L, 1);
   struct utimbuf utb, *buf;
 
-  if (lua_gettop(L) == 1)       /* set to current date/time */
+  /* set to current date/time */
+  if (lua_isnoneornil(L, 2) && lua_isnoneornil(L, 3))
     buf = NULL;
   else {
-    utb.actime = (time_t) luaL_optnumber(L, 2, 0);
+    utb.actime = (time_t) luaL_optnumber(L, 2, (lua_Number) time(NULL));
     utb.modtime = (time_t) luaL_optinteger(L, 3, utb.actime);
     buf = &utb;
   }

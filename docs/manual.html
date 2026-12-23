@@ -262,7 +262,8 @@ LuaFileSystem offers the following functions:
     Both times are provided in seconds (which should be generated with
     Lua standard function <code>os.time</code>).
     If the modification time is omitted, the access time provided is used;
-    if both times are omitted, the current time is used.<br />
+    if both times are omitted, the current time is used. <code>nil</code> is the same as an
+    omitted time. If only the access time is <code>nil</code>, it is set to the current time.<br />
     Returns <code>true</code> in case of success or <code>nil</code>, an error message and
     a system-dependent error code in case of error.
     </dd>

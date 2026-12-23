@@ -1,10 +1,10 @@
 #!/usr/bin/env lua5.1
 
-local tmp = "/tmp"
+local is_unix = package.config:sub(1,1) == "/"
+
+local tmp = is_unix and "/tmp" or "."
 local sep = string.match (package.config, "[^\n]+")
 local upper = ".."
-
-local is_unix = package.config:sub(1,1) == "/"
 
 local lfs = require"lfs"
 print (lfs._VERSION)
@@ -130,6 +130,28 @@ if lfs.link (tmpfile, "_a_link_for_test_", true) then
   assert (os.remove"_a_link_for_test_")
   assert (os.remove"_a_hard_link_for_test_")
 end
+
+io.write(".")
+io.flush()
+
+-- Without a time, or with nil, the current time is used
+local function is_now (time)
+  return math.abs(os.difftime(os.time(), time)) < 60
+end
+assert (lfs.touch (tmpfile, testdate, testdate))
+assert (lfs.touch (tmpfile, nil))
+assert (is_now(lfs.attributes (tmpfile, "modification")))
+assert (lfs.touch (tmpfile, testdate, testdate))
+assert (lfs.touch (tmpfile, nil, nil))
+assert (is_now(lfs.attributes (tmpfile, "modification")))
+assert (lfs.touch (tmpfile, nil, testdate))
+new_att = assert (lfs.attributes (tmpfile))
+assert (is_now(new_att.access), "access time is not the current time")
+assert (new_att.modification == testdate)
+assert (lfs.touch (tmpfile))
+assert (lfs.touch (tmpfile, testdate, nil))
+new_att = assert (lfs.attributes (tmpfile))
+assert (new_att.modification == testdate)
 
 io.write(".")
 io.flush()
