@@ -201,7 +201,7 @@ static int lfs_win32_errno(DWORD error)
   }
 }
 
-/* Pushes nil and the message of the last error of Windows */
+/* Pushes nil, the message and the errno of the last error of Windows */
 static int lfs_win32_pusherror(lua_State * L)
 {
   const DWORD error = GetLastError();
@@ -221,7 +221,8 @@ static int lfs_win32_pusherror(lua_State * L)
     else
       lua_pushfstring(L, "Windows error %d", (int) error);
   }
-  return 2;
+  lua_pushinteger(L, en ? en : EINVAL);
+  return 3;
 }
 
 #define TICKS_PER_SECOND 10000000
@@ -234,28 +235,76 @@ static time_t windowsToUnixTime(FILETIME ft)
   return (time_t) (uli.QuadPart / TICKS_PER_SECOND - EPOCH_DIFFERENCE);
 }
 
+/* Data of a symbolic link or a junction, only declared in the driver kit */
+typedef struct lfs_reparse_data {
+  DWORD tag;
+  WORD length;
+  WORD reserved;
+  WORD substitute_offset;
+  WORD substitute_length;
+  WORD print_offset;
+  WORD print_length;
+  WCHAR names[1];               /* a symbolic link has a DWORD of flags first */
+} lfs_reparse_data;
+
+typedef union lfs_reparse_buffer {
+  lfs_reparse_data data;
+  char bytes[MAXIMUM_REPARSE_DATA_BUFFER_SIZE];
+} lfs_reparse_buffer;
+
+/*
+** Reads the data of a symbolic link or a junction.
+** Returns 1 if successful, 0 on failure (with errno set, EINVAL = no link).
+*/
+static int lfs_win32_readlink(const char *path, lfs_reparse_buffer * buffer)
+{
+  DWORD size, error;
+  BOOL ok;
+  HANDLE h = CreateFileA(path, 0,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                         NULL, OPEN_EXISTING,
+                         FILE_FLAG_OPEN_REPARSE_POINT
+                         | FILE_FLAG_BACKUP_SEMANTICS, NULL);
+  if (h == INVALID_HANDLE_VALUE) {
+    errno = lfs_win32_errno(GetLastError());
+    if (!errno)
+      errno = EINVAL;
+    return 0;
+  }
+  ok = DeviceIoControl(h, FSCTL_GET_REPARSE_POINT, NULL, 0, buffer,
+                       sizeof(*buffer), &size, NULL);
+  error = GetLastError();
+  CloseHandle(h);
+  if (ok && (buffer->data.tag == IO_REPARSE_TAG_SYMLINK
+             || buffer->data.tag == IO_REPARSE_TAG_MOUNT_POINT))
+    return 1;
+  errno = ok ? 0 : lfs_win32_errno(error);
+  if (!errno)
+    errno = EINVAL;
+  return 0;
+}
+
 static int lfs_win32_lstat(const char *path, STAT_STRUCT * buffer)
 {
   WIN32_FILE_ATTRIBUTE_DATA win32buffer;
-  if (GetFileAttributesEx(path, GetFileExInfoStandard, &win32buffer)) {
-    if (!(win32buffer.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
-      return STAT_FUNC(path, buffer);
-    }
-    buffer->st_mode = _S_IFLNK;
-    buffer->st_dev = 0;
-    buffer->st_ino = 0;
-    buffer->st_nlink = 0;
-    buffer->st_uid = 0;
-    buffer->st_gid = 0;
-    buffer->st_rdev = 0;
-    buffer->st_atime = windowsToUnixTime(win32buffer.ftLastAccessTime);
-    buffer->st_mtime = windowsToUnixTime(win32buffer.ftLastWriteTime);
-    buffer->st_ctime = windowsToUnixTime(win32buffer.ftCreationTime);
-    buffer->st_size = 0;
-    return 0;
-  } else {
-    return 1;
+  lfs_reparse_buffer link;
+  if (!GetFileAttributesEx(path, GetFileExInfoStandard, &win32buffer)) {
+    errno = lfs_win32_errno(GetLastError());
+    if (!errno)
+      errno = EINVAL;
+    return -1;
   }
+  /* there are other reparse points than links, e.g. files of OneDrive */
+  if (!(win32buffer.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
+      || !lfs_win32_readlink(path, &link)) {
+    return STAT_FUNC(path, buffer);
+  }
+  memset(buffer, 0, sizeof(*buffer));
+  buffer->st_mode = _S_IFLNK;
+  buffer->st_atime = windowsToUnixTime(win32buffer.ftLastAccessTime);
+  buffer->st_mtime = windowsToUnixTime(win32buffer.ftLastWriteTime);
+  buffer->st_ctime = windowsToUnixTime(win32buffer.ftCreationTime);
+  return 0;
 }
 
 #endif
@@ -784,7 +833,19 @@ static int make_link(lua_State * L)
   int symbolic = lua_toboolean(L, 3);
   STAT_STRUCT oldpathinfo;
   int is_dir = 0;
-  if (STAT_FUNC(oldpath, &oldpathinfo) == 0) {
+  const char *target = oldpath;
+  if (symbolic && *oldpath != '/' && *oldpath != '\\'
+      && !(*oldpath && oldpath[1] == ':')) {
+    /* a relative link starts in the directory of the link */
+    const char *name = newpath + strlen(newpath);
+    while (name > newpath && !strchr("/\\:", name[-1]))
+      name--;
+    lua_pushlstring(L, newpath, name - newpath);
+    lua_pushstring(L, oldpath);
+    lua_concat(L, 2);
+    target = lua_tostring(L, -1);
+  }
+  if (STAT_FUNC(target, &oldpathinfo) == 0) {
     is_dir = S_ISDIR(oldpathinfo.st_mode) != 0;
   }
   if (!symbolic && is_dir) {
@@ -794,17 +855,21 @@ static int make_link(lua_State * L)
     return 2;
   }
 
-  int result = symbolic ? CreateSymbolicLink(newpath, oldpath, is_dir)
-      : CreateHardLink(newpath, oldpath, NULL);
-
-  if (result) {
-    return pushresult(L, result, NULL);
+  int result;
+  if (symbolic) {
+    /* 2 = SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE: no administrator is
+       necessary in the developer mode, unknown before Windows 10 1703 */
+    result = CreateSymbolicLink(newpath, oldpath, is_dir | 2);
+    if (!result && GetLastError() == ERROR_INVALID_PARAMETER)
+      result = CreateSymbolicLink(newpath, oldpath, is_dir);
   } else {
-    lua_pushnil(L);
-    lua_pushstring(L, symbolic ? "make_link CreateSymbolicLink() failed"
-                   : "make_link CreateHardLink() failed");
-    return 2;
+    result = CreateHardLink(newpath, oldpath, NULL);
   }
+
+  if (!result)
+    return lfs_win32_pusherror(L);
+  lua_pushboolean(L, 1);
+  return 1;
 #endif
 }
 
@@ -1318,13 +1383,33 @@ static int push_link_target(lua_State * L)
 {
   const char *file = luaL_checkstring(L, 1);
 #ifdef _WIN32
-  HANDLE h = CreateFile(file, GENERIC_READ,
-                        FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
-                        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-  if (h == INVALID_HANDLE_VALUE) {
-    return lfs_win32_pusherror(L);
+  lfs_reparse_buffer link;
+  const WCHAR *name;
+  int len, size;
+  char *target;
+  if (!lfs_win32_readlink(file, &link))
+    return 0;
+  name = link.data.names;
+  if (link.data.tag == IO_REPARSE_TAG_SYMLINK)
+    name += sizeof(DWORD) / sizeof(WCHAR);
+  if (link.data.print_length > 0) {
+    name += link.data.print_offset / sizeof(WCHAR);
+    len = link.data.print_length / sizeof(WCHAR);
+  } else {                      /* optional, the other name is for the kernel */
+    name += link.data.substitute_offset / sizeof(WCHAR);
+    len = link.data.substitute_length / sizeof(WCHAR);
+    if (len > 4 && wcsncmp(name, L"\\??\\", 4) == 0) {
+      name += 4;
+      len -= 4;
+    }
   }
-#endif
+  size = WideCharToMultiByte(LFS_CODEPAGE, 0, name, len, NULL, 0, NULL, NULL);
+  target = (char *) lua_newuserdata(L, size + 1);
+  WideCharToMultiByte(LFS_CODEPAGE, 0, name, len, target, size, NULL, NULL);
+  lua_pushlstring(L, target, size);
+  lua_remove(L, -2);
+  return 1;
+#else
   char *target = NULL;
   int tsize = 0, size = 256;        /* size = initial buffer capacity */
   int ok = 0;
@@ -1334,21 +1419,11 @@ static int push_link_target(lua_State * L)
       break;
     }
     target = target2;
-#ifdef _WIN32
-    tsize = (int)GetFinalPathNameByHandle(h, target, size, FILE_NAME_OPENED);
-#else
     tsize = (int)readlink(file, target, size);
-#endif
     if (tsize < 0) {            /* a readlink() error occurred */
       break;
     }
     if (tsize < size) {
-#ifdef _WIN32
-      if (tsize > 4 && strncmp(target, "\\\\?\\", 4) == 0) {
-        memmove(target, target + 4, tsize - 3);
-        tsize -= 4;
-      }
-#endif
       ok = 1;
       break;
     }
@@ -1359,11 +1434,9 @@ static int push_link_target(lua_State * L)
     target[tsize] = '\0';
     lua_pushlstring(L, target, tsize);
   }
-#ifdef _WIN32
-  CloseHandle(h);
-#endif
   free(target);
   return ok;
+#endif
 }
 
 /*

@@ -221,7 +221,11 @@ LuaFileSystem offers the following functions:
     <dd>Creates a link. The first argument is the object to link to
     and the second is the name of the link. If the optional third
     argument is true, the link will by a symbolic link (by default, a
-    hard link is created).
+    hard link is created). A relative <code>old</code> of a symbolic link starts in the directory
+    of the link.<br />
+    Returns <code>true</code> in case of success or <code>nil</code>, an error message and
+    a system-dependent error code in case of error. On Windows, a symbolic link needs
+    administrator rights or the developer mode.
     </dd>
     
     <dt><a name="mkdir"></a><strong><code>lfs.mkdir (dirname)</code></strong></dt>
@@ -252,9 +256,10 @@ LuaFileSystem offers the following functions:
     <dd>Identical to <a href="#attributes">lfs.attributes</a> except that
     it obtains information about the link itself (not the file it refers to).
     It also adds a <strong><code>target</code></strong> field, containing
-    the file name that the symlink points to.
-    On Windows this function does not yet support links, and is identical to
-    <code>lfs.attributes</code>.
+    the file name that the symlink points to, exactly as it is stored in the link. The field is
+    missing if the file is not a link; asking for <code>"target"</code> then returns <code>nil</code>,
+    an error message and a system-dependent error code.
+    On Windows, junctions are treated like symbolic links.
     </dd>
 
     <dt><a name="touch"></a><strong><code>lfs.touch (filepath [, atime [, mtime]])</code></strong></dt>
