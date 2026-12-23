@@ -325,6 +325,120 @@ static FILE *check_file(lua_State * L, int idx, const char *funcname)
 #endif
 }
 
+/*
+** Access to files of a different C runtime (Windows only)
+**
+** _DLL is predefined by the compiler if the C runtime is linked as a DLL
+** (/MD). All modules share this DLL, and the functions of the C runtime can
+** be used for the files of Lua. Without _DLL (/MT), lfs.dll and lua.dll have
+** separate copies of the C runtime, each with its own table of open files. A
+** file opened by Lua is valid only for the copy in lua.dll, with the functions
+** of the copy in lfs.dll the program ends without an error message.
+**
+** So the functions are taken from the module that has opened the file. The
+** lua.dll of OneLuaPro exports them with the prefix "olp_". With another
+** lua.dll, the functions below fail with ENOSYS.
+*/
+#if defined(_MSC_VER) && !defined(_DLL) && LUA_VERSION_NUM >= 502
+#define LFS_FILE_RUNTIME
+
+typedef struct file_runtime {
+  int (__cdecl * get_fileno) (FILE *);
+  int (__cdecl * locking) (int, int, long);
+  int (__cdecl * setmode) (int, int);
+  int *(__cdecl * get_errno) (void);
+} file_runtime;
+
+/*
+** Gets the functions for the file at index 1.
+** Returns 1 if successful, 0 on failure (with errno set).
+*/
+static int get_file_runtime(lua_State * L, file_runtime * rt)
+{
+  const DWORD flags = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+      | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+  HMODULE owner, self;
+  /* closef belongs to the module that has opened the file */
+  lua_CFunction closef = ((luaL_Stream *) lua_touserdata(L, 1))->closef;
+  if (GetModuleHandleExA(flags, (LPCSTR) closef, &owner)
+      && GetModuleHandleExA(flags, (LPCSTR) get_file_runtime, &self)) {
+    if (owner == self) {        /* lfs is linked into the same module */
+      rt->get_fileno = _fileno;
+      rt->locking = _locking;
+      rt->setmode = _setmode;
+      rt->get_errno = _errno;
+      return 1;
+    }
+    rt->get_fileno =
+        (int (__cdecl *) (FILE *)) GetProcAddress(owner, "olp_fileno");
+    rt->locking =
+        (int (__cdecl *) (int, int, long)) GetProcAddress(owner, "olp_locking");
+    rt->setmode =
+        (int (__cdecl *) (int, int)) GetProcAddress(owner, "olp_setmode");
+    rt->get_errno =
+        (int *(__cdecl *) (void)) GetProcAddress(owner, "olp_errno");
+    if (rt->get_fileno && rt->locking && rt->setmode && rt->get_errno)
+      return 1;
+  }
+  errno = ENOSYS;
+  return 0;
+}
+
+/*
+** Calls the method 'seek' of the file at index 1.
+** Returns the new position or -1 on failure (with errno set).
+*/
+static long file_seek(lua_State * L, const char *whence, long offset)
+{
+  long pos;
+  lua_getfield(L, 1, "seek");
+  lua_pushvalue(L, 1);
+  lua_pushstring(L, whence);
+  lua_pushinteger(L, offset);
+  lua_call(L, 3, 3);            /* position or nil, message, errno */
+  if (lua_isnil(L, -3)) {
+    pos = -1;
+    errno = (int) lua_tointeger(L, -1);
+  } else {
+    pos = (long) lua_tointeger(L, -3);
+  }
+  lua_pop(L, 3);
+  return pos;
+}
+
+/* Same as fseek and _locking for the file at index 1, 0 = up to the end */
+static int file_locking(lua_State * L, FILE * fh, int lkmode, long start,
+                        long len)
+{
+  file_runtime rt;
+  int code;
+  if (!get_file_runtime(L, &rt))
+    return -1;
+  if (!len && (len = file_seek(L, "end", 0L)) == -1)
+    return -1;
+  if (file_seek(L, "set", start) == -1)
+    return -1;
+  code = rt.locking(rt.get_fileno(fh), lkmode, len);
+  if (code == -1)
+    errno = *rt.get_errno();
+  return code;
+}
+
+/* Same as _setmode for the file at index 1 */
+static int file_setmode(lua_State * L, FILE * fh, int mode)
+{
+  file_runtime rt;
+  int res;
+  if (!get_file_runtime(L, &rt))
+    return -1;
+  res = rt.setmode(rt.get_fileno(fh), mode);
+  if (res == -1)
+    errno = *rt.get_errno();
+  return res;
+}
+
+#endif
+
 
 /*
 **
@@ -365,6 +479,9 @@ static int _file_lock(lua_State * L, FILE * fh, const char *mode,
   default:
     return luaL_error(L, "%s: invalid mode", funcname);
   }
+#ifdef LFS_FILE_RUNTIME
+  code = file_locking(L, fh, lkmode, start, len);
+#else
   if (!len) {
     fseek(fh, 0L, SEEK_END);
     len = ftell(fh);
@@ -374,6 +491,7 @@ static int _file_lock(lua_State * L, FILE * fh, const char *mode,
   code = locking(fileno(fh), lkmode, len);
 #else
   code = _locking(fileno(fh), lkmode, len);
+#endif
 #endif
 #else
   struct flock f;
@@ -489,7 +607,11 @@ static int lfs_g_setmode(lua_State * L, FILE * f, int arg)
   static const int mode[] = { _O_BINARY, _O_TEXT };
   static const char *const modenames[] = { "binary", "text", NULL };
   int op = luaL_checkoption(L, arg, NULL, modenames);
+#ifdef LFS_FILE_RUNTIME
+  int res = file_setmode(L, f, mode[op]);
+#else
   int res = lfs_setmode(f, mode[op]);
+#endif
   if (res != -1) {
     int i;
     lua_pushboolean(L, 1);

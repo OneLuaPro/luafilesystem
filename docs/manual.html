@@ -238,7 +238,11 @@ LuaFileSystem offers the following functions:
     Returns <code>true</code> followed the previous mode string for the file, or
     <code>nil</code> followed by an error string in case of errors.
     On non-Windows platforms, where the two modes are identical,
-    setting the mode has no effect, and the mode is always returned as <code>binary</code>.
+    setting the mode has no effect, and the mode is always returned as <code>binary</code>.<br />
+    If <code>lfs</code> for Windows is built with the static C runtime (<code>/MT</code>), this function,
+    <a href="#lock"><code>lfs.lock</code></a> and <a href="#unlock"><code>lfs.unlock</code></a> need the
+    <code>lua.dll</code> of OneLuaPro. With another <code>lua.dll</code> they return <code>nil</code> and
+    <code>Function not implemented</code>.
     </dd>
     
     <dt><a name="symlinkattributes"></a><strong><code>lfs.symlinkattributes (filepath [, request_name])</code></strong></dt>
