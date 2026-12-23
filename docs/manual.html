@@ -197,7 +197,9 @@ LuaFileSystem offers the following functions:
     Each time the iterator is called with <code>dir_obj</code> it returns a directory entry's name as a string, or
     <code>nil</code> if there are no more entries. You can also iterate by calling <code>dir_obj:next()</code>, and
     explicitly close the directory before the iteration finished with <code>dir_obj:close()</code>.
-    Raises an error if <code>path</code> is not a directory.
+    Raises an error if <code>path</code> is not a directory or cannot be opened.
+    On Windows, paths with more than 260 characters need the prefix <code>\\?\</code>, for example
+    <code>\\?\C:\dir</code>, unless long paths are enabled in Windows and in the Lua interpreter.
     </dd>
     
     <dt><a name="lock"></a><strong><code>lfs.lock (filehandle, mode[, start[, length]])</code></strong></dt>

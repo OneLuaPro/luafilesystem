@@ -37,6 +37,7 @@
 #include <direct.h>
 #include <windows.h>
 #include <io.h>
+#include <wchar.h>
 #include <sys/locking.h>
 
 #ifdef __BORLANDC__
@@ -100,8 +101,9 @@
 typedef struct dir_data {
   int closed;
 #ifdef _WIN32
-  intptr_t hFile;
-  char pattern[MAX_PATH + 1];
+  intptr_t hFile;               /* -1 if the directory has no entries */
+  int first;                    /* entry has not been returned yet */
+  struct _wfinddata_t entry;
 #else
   DIR *dir;
 #endif
@@ -621,40 +623,95 @@ static int remove_dir(lua_State * L)
 }
 
 
+#ifdef _WIN32
+
+/* Code page of file names in the C runtime and in the "A" functions */
+#define LFS_CODEPAGE (AreFileApisANSI() ? CP_ACP : CP_OEMCP)
+
+/* A character of a file name takes up to 4 bytes, depending on the code page.
+   The names in struct _finddata_t have only 260 bytes. */
+#define LFS_MAXNAMELEN (4 * MAX_PATH)
+
+/*
+** Opens the directory and reads its first entry.
+** Returns 1 if successful, 0 on failure (with errno set).
+*/
+static int dir_open(lua_State * L, dir_data * d, const char *path)
+{
+  wchar_t *pattern;
+  DWORD attributes, error;
+  int len = MultiByteToWideChar(LFS_CODEPAGE, 0, path, -1, NULL, 0);
+  if (len <= 1) {               /* empty path */
+    errno = ENOENT;
+    return 0;
+  }
+  /* space for path (with '\0'), separator and '*' */
+  pattern = (wchar_t *) lua_newuserdata(L, (len + 2) * sizeof(wchar_t));
+  MultiByteToWideChar(LFS_CODEPAGE, 0, path, -1, pattern, len);
+  len--;
+  if (pattern[len - 1] != L'/' && pattern[len - 1] != L'\\')
+    pattern[len++] = L'\\';
+  pattern[len] = L'*';
+  pattern[len + 1] = L'\0';
+
+  d->hFile = _wfindfirst(pattern, &d->entry);
+  if (d->hFile != -1) {
+    d->first = 1;
+    lua_pop(L, 1);              /* pattern */
+    return 1;
+  }
+  error = GetLastError();
+  if (error == ERROR_ACCESS_DENIED) {
+    errno = EACCES;
+  } else if (error == ERROR_DIRECTORY) {
+    errno = ENOTDIR;
+  } else if (errno == ENOENT) {
+    /* the root directory of an empty drive does not even contain "." */
+    pattern[len] = L'\0';
+    attributes = GetFileAttributesW(pattern);
+    if (attributes != INVALID_FILE_ATTRIBUTES
+        && (attributes & FILE_ATTRIBUTE_DIRECTORY)) {
+      lua_pop(L, 1);            /* pattern */
+      return 1;
+    }
+    errno = ENOENT;
+  }
+  return 0;
+}
+
+#endif
+
 /*
 ** Directory iterator
 */
 static int dir_iter(lua_State * L)
 {
 #ifdef _WIN32
-  struct _finddata_t c_file;
+  char name[LFS_MAXNAMELEN];
 #else
   struct dirent *entry;
 #endif
   dir_data *d = (dir_data *) luaL_checkudata(L, 1, DIR_METATABLE);
   luaL_argcheck(L, d->closed == 0, 1, "closed directory");
 #ifdef _WIN32
-  if (d->hFile == 0L) {         /* first entry */
-    if ((d->hFile = _findfirst(d->pattern, &c_file)) == -1L) {
-      lua_pushnil(L);
-      lua_pushstring(L, strerror(errno));
-      d->closed = 1;
-      return 2;
-    } else {
-      lua_pushstring(L, c_file.name);
-      return 1;
-    }
-  } else {                      /* next entry */
-    if (_findnext(d->hFile, &c_file) == -1L) {
-      /* no more entries => close directory */
+  if (d->first) {
+    d->first = 0;
+  } else if (d->hFile == -1 || _wfindnext(d->hFile, &d->entry) == -1) {
+    int failed = d->hFile != -1 && errno != ENOENT;
+    int en = errno;
+    /* no more entries => close directory */
+    if (d->hFile != -1)
       _findclose(d->hFile);
-      d->closed = 1;
-      return 0;
-    } else {
-      lua_pushstring(L, c_file.name);
-      return 1;
-    }
+    d->closed = 1;
+    if (failed)
+      return luaL_error(L, "cannot read directory: %s", strerror(en));
+    return 0;
   }
+  if (!WideCharToMultiByte(LFS_CODEPAGE, 0, d->entry.name, -1,
+                           name, sizeof(name), NULL, NULL))
+    return luaL_error(L, "cannot convert file name to the code page");
+  lua_pushstring(L, name);
+  return 1;
 #else
   if ((entry = readdir(d->dir)) != NULL) {
     lua_pushstring(L, entry->d_name);
@@ -674,9 +731,9 @@ static int dir_iter(lua_State * L)
 */
 static int dir_close(lua_State * L)
 {
-  dir_data *d = (dir_data *) lua_touserdata(L, 1);
+  dir_data *d = (dir_data *) luaL_checkudata(L, 1, DIR_METATABLE);
 #ifdef _WIN32
-  if (!d->closed && d->hFile) {
+  if (!d->closed && d->hFile != -1) {
     _findclose(d->hFile);
   }
 #else
@@ -702,16 +759,14 @@ static int dir_iter_factory(lua_State * L)
   lua_setmetatable(L, -2);
   d->closed = 0;
 #ifdef _WIN32
-  d->hFile = 0L;
-  if (strlen(path) > MAX_PATH - 2)
-    luaL_error(L, "path too long: %s", path);
-  else
-    sprintf(d->pattern, "%s/*", path);
+  d->hFile = -1;
+  d->first = 0;
+  if (!dir_open(L, d, path))
 #else
   d->dir = opendir(path);
   if (d->dir == NULL)
-    luaL_error(L, "cannot open %s: %s", path, strerror(errno));
 #endif
+    luaL_error(L, "cannot open %s: %s", path, strerror(errno));
 #if LUA_VERSION_NUM >= 504
   lua_pushnil(L);
   lua_pushvalue(L, -2);
