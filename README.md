@@ -19,7 +19,7 @@ Forked from https://lunarmodules.github.io/luafilesystem.
 
 ### Prerequisites
 
-LuaFileSystem with CMake Support relies on an installation of [Lua with CMake Support](https://github.com/KritzelKratzel/lua#readme). The same toolchain which has been used with *Lua with CMake Support* is required. LuaFileSystem gets all necessary path, header and library information from CMake `liblua` package data and will be installed automatically into the right directory locations - no hassle with `package.path` settings anymore.
+LuaFileSystem with CMake Support relies on an installation of [Lua with CMake Support](https://github.com/OneLuaPro/lua#readme). The same toolchain which has been used with *Lua with CMake Support* is required. LuaFileSystem gets all necessary path, header and library information from CMake `liblua` package data and will be installed automatically into the right directory locations - no hassle with `package.path` settings anymore.
 
 **Notice:** Present `Makefiles`  stem from original LuaFileSystem source code and are not used within the context of the CMake-based build infrastructure. Simply ignore them.
 
@@ -30,7 +30,7 @@ Open `Developer Command Prompt for VS 2022` and change drive and directory. Down
 ```cmd
 c:
 cd c:\Temp
-git clone https://github.com/KritzelKratzel/luafilesystem
+git clone https://github.com/OneLuaPro/luafilesystem
 cd luafilesystem
 ```
 
@@ -56,7 +56,7 @@ $ ./SyncFork.sh
 Original remote repo found.
 Already on 'master'
 Your branch is up to date with 'origin/master'.
-From github.com:KritzelKratzel/luafilesystem
+From github.com:OneLuaPro/luafilesystem
  * branch            master     -> FETCH_HEAD
 Already up to date.
 Already up to date.
