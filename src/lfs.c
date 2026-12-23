@@ -25,6 +25,7 @@
 #define _LARGEFILE64_SOURCE
 #endif
 
+#include <ctype.h>
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>
@@ -56,6 +57,7 @@
 #include <unistd.h>
 #include <dirent.h>
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/types.h>
 #include <utime.h>
 #include <sys/param.h>          /* for MAXPATHLEN */
@@ -170,14 +172,55 @@ typedef struct dir_data {
 
 #ifdef _WIN32
 
+/* Returns the errno for an error code of Windows, 0 if there is none */
+static int lfs_win32_errno(DWORD error)
+{
+  switch (error) {
+  case ERROR_FILE_NOT_FOUND:
+  case ERROR_PATH_NOT_FOUND:
+  case ERROR_INVALID_DRIVE:
+  case ERROR_INVALID_NAME:
+  case ERROR_BAD_NETPATH:
+  case ERROR_BAD_NET_NAME:
+    return ENOENT;
+  case ERROR_ACCESS_DENIED:
+  case ERROR_WRITE_PROTECT:
+    return EACCES;
+  case ERROR_PRIVILEGE_NOT_HELD:
+    return EPERM;
+  case ERROR_FILE_EXISTS:
+  case ERROR_ALREADY_EXISTS:
+  case ERROR_SHARING_VIOLATION:
+    return EEXIST;
+  case ERROR_NOT_SAME_DEVICE:
+    return EXDEV;
+  case ERROR_DIRECTORY:
+    return ENOTDIR;
+  default:
+    return 0;
+  }
+}
+
+/* Pushes nil and the message of the last error of Windows */
 static int lfs_win32_pusherror(lua_State * L)
 {
-  int en = GetLastError();
+  const DWORD error = GetLastError();
+  const int en = lfs_win32_errno(error);
   lua_pushnil(L);
-  if (en == ERROR_FILE_EXISTS || en == ERROR_SHARING_VIOLATION)
-    lua_pushstring(L, "File exists");
-  else
+  if (en) {
     lua_pushstring(L, strerror(en));
+  } else {
+    char message[256];
+    DWORD len = FormatMessageA(FORMAT_MESSAGE_FROM_SYSTEM
+                               | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, error,
+                               0, message, sizeof(message), NULL);
+    while (len > 0 && isspace((unsigned char) message[len - 1]))
+      len--;                    /* line end */
+    if (len > 0)
+      lua_pushlstring(L, message, len);
+    else
+      lua_pushfstring(L, "Windows error %d", (int) error);
+  }
   return 2;
 }
 
@@ -528,6 +571,9 @@ static int lfs_lock_dir(lua_State * L)
   char *ln;
   const char *lockfile = "/lockfile.lfs";
   const char *path = luaL_checklstring(L, 1, &pathl);
+  /* Windows deletes the lockfile when the process ends, however it ends. So a
+     lockfile in use is never stale, the number is only checked. */
+  luaL_optnumber(L, 2, 0);
   ln = (char *) malloc(pathl + strlen(lockfile) + 1);
   if (!ln) {
     lua_pushnil(L);
@@ -561,14 +607,49 @@ static int lfs_unlock_dir(lua_State * L)
 #else
 typedef struct lfs_Lock {
   char *ln;
+  time_t created;               /* date of the lockfile */
 } lfs_Lock;
+
+/*
+** Creates the lockfile, a symbolic link. An existing one is replaced if it is
+** older than 'seconds' (negative = never).
+** Returns 0 if successful, -1 on failure (with errno set).
+*/
+static int create_lockfile(const char *ln, const char *path, lua_Number seconds)
+{
+  struct stat info;
+  int fd, res, en;
+  res = symlink("lock", ln);
+  if (res == 0 || errno != EEXIST || seconds < 0)
+    return res;
+  /* Several processes may find the same stale lockfile. Only one at a time may
+     check and replace it, otherwise the second one removes the new lockfile of
+     the first one. The system releases this lock with the process. */
+  fd = open(path, O_RDONLY);
+#ifdef LOCK_EX
+  if (fd != -1)
+    flock(fd, LOCK_EX);
+#endif
+  if (lstat(ln, &info) == 0
+      && difftime(time(NULL), info.st_mtime) > (double) seconds)
+    unlink(ln);
+  res = symlink("lock", ln);
+  en = errno;
+  if (fd != -1)
+    close(fd);
+  errno = en;
+  return res;
+}
+
 static int lfs_lock_dir(lua_State * L)
 {
   lfs_Lock *lock;
   size_t pathl;
   char *ln;
   const char *lockfile = "/lockfile.lfs";
+  struct stat info;
   const char *path = luaL_checklstring(L, 1, &pathl);
+  const lua_Number seconds = luaL_optnumber(L, 2, -1);
   lock = (lfs_Lock *) lua_newuserdata(L, sizeof(lfs_Lock));
   ln = (char *) malloc(pathl + strlen(lockfile) + 1);
   if (!ln) {
@@ -578,13 +659,15 @@ static int lfs_lock_dir(lua_State * L)
   }
   strcpy(ln, path);
   strcat(ln, lockfile);
-  if (symlink("lock", ln) == -1) {
+  if (create_lockfile(ln, path, seconds) == -1) {
+    const int en = errno;
     free(ln);
     lua_pushnil(L);
-    lua_pushstring(L, strerror(errno));
+    lua_pushstring(L, strerror(en));
     return 2;
   }
   lock->ln = ln;
+  lock->created = lstat(ln, &info) == 0 ? info.st_mtime : 0;
   luaL_getmetatable(L, LOCK_METATABLE);
   lua_setmetatable(L, -2);
   return 1;
@@ -594,7 +677,10 @@ static int lfs_unlock_dir(lua_State * L)
 {
   lfs_Lock *lock = (lfs_Lock *) luaL_checkudata(L, 1, LOCK_METATABLE);
   if (lock->ln) {
-    unlink(lock->ln);
+    /* not if another process has replaced it because it was stale */
+    struct stat info;
+    if (lstat(lock->ln, &info) == 0 && info.st_mtime == lock->created)
+      unlink(lock->ln);
     free(lock->ln);
     lock->ln = NULL;
   }

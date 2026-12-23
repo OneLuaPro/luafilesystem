@@ -1,7 +1,7 @@
 #!/usr/bin/env lua5.1
 
--- Tests of lfs.lock, lfs.unlock and lfs.setmode. Run it in a directory where
--- files can be created.
+-- Tests of lfs.lock, lfs.unlock, lfs.setmode and lfs.lock_dir. Run it in a
+-- directory where files can be created.
 
 local lfs = require"lfs"
 local is_windows = package.config:sub(1,1) == "\\"
@@ -111,6 +111,46 @@ test("setmode of a pipe", function ()
   pipe:close()
   assert(result, err)
   assert(line == (is_windows and "x\r\n" or "x\n"), ("%q"):format(line))
+end)
+
+test("lock_dir locks a directory once", function ()
+  local lock = assert(lfs.lock_dir("."))
+  local again, err = lfs.lock_dir(".")
+  lock:free()
+  assert(not again)
+  assert(err == "File exists", err)
+  lock = assert(lfs.lock_dir("."))
+  lock:free()
+  lock:free()
+  assert(not lfs.symlinkattributes("lockfile.lfs", "mode"))
+end)
+
+test("lock_dir tells the reason of an error", function ()
+  local lock, err = lfs.lock_dir("nope")
+  assert(not lock)
+  assert(err == "No such file or directory", err)
+  assert(not pcall(lfs.lock_dir, ".", "x"))
+end)
+
+test("lock_dir replaces a stale lock", function ()
+  local lock = assert(lfs.lock_dir("."))
+  local start = os.time()
+  local early = lfs.lock_dir(".", 60)
+  repeat until os.difftime(os.time(), start) >= 3
+  local never = lfs.lock_dir(".")
+  local second, err = lfs.lock_dir(".", 1)
+  lock:free()                   -- must not remove the second lock
+  local third = lfs.lock_dir(".")
+  if second then second:free() end
+  if third then third:free() end
+  assert(not early, "lock was not stale yet")
+  assert(not never, "lock is never stale without a time")
+  if is_windows then            -- the lock is in use
+    assert(not second and err == "File exists", err)
+  else
+    assert(second, err)
+    assert(not third, "wrong lock removed")
+  end
 end)
 
 print(("%d passed, %d failed, %d skipped"):format(passed, failed, skipped))
